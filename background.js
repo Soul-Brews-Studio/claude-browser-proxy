@@ -41,6 +41,25 @@ function navigateAndWait(tabId, url, timeoutMs = 15000) {
   });
 }
 
+// A synthetic .click() is enough for most of this page, but not for the model
+// switcher: measured 2026-08-01, the click lands and Gemini simply does not react
+// (aria-expanded stays null, the overlay stays empty). Only a *trusted* event opens
+// it, and the one way an extension can produce one is the DevTools protocol.
+// The debugger banner is the price; attach for the click and detach immediately.
+async function trustedClick(tabId, x, y) {
+  const target = { tabId };
+  await chrome.debugger.attach(target, '1.3');
+  try {
+    const base = { x, y, button: 'left', buttons: 1, clickCount: 1 };
+    await chrome.debugger.sendCommand(target, 'Input.dispatchMouseEvent', { type: 'mouseMoved', ...base, buttons: 0 });
+    await chrome.debugger.sendCommand(target, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...base });
+    await chrome.debugger.sendCommand(target, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...base, buttons: 0 });
+  } finally {
+    // detach in finally: a failed dispatch must not leave the banner up forever
+    try { await chrome.debugger.detach(target); } catch (e) { /* already gone */ }
+  }
+}
+
 // Connect to MQTT broker with LWT
 function connect() {
   console.log('[MQTT] Connecting to', MQTT_URL);
@@ -812,75 +831,163 @@ Use double newlines between timestamps!`;
         result = { downloadId: dlId };
         break;
 
+      // `world: 'MAIN'` is required. Without it the injected function runs in the
+      // extension's isolated world, where MV3's CSP forbids turning a string into
+      // code — every execute died with "Evaluating a string as JavaScript violates
+      // the Content Security Policy" and, before the tab-scope fix, died silently.
+      // MV3 does not let an extension relax its own CSP, so the only way to run
+      // caller-supplied code is to leave the isolated world. In MAIN the page's CSP
+      // applies instead; report that plainly rather than returning undefined.
       case 'execute':
         result = await chrome.scripting.executeScript({
           target: { tabId: tab.id },
-          func: (code) => {
+          world: 'MAIN',
+          func: async (code) => {
+            // Gemini enforces Trusted Types (`require-trusted-types-for 'script'`),
+            // so even in MAIN a raw string cannot become code. A policy whose
+            // createScript is identity is the sanctioned way through; the page's
+            // `trusted-types` directive may still refuse the policy name, which is
+            // why the failure is reported instead of swallowed.
+            const report = { hasTrustedTypes: !!window.trustedTypes };
+            let src = code;
             try {
-              return eval(code);
+              const tt = window.trustedTypes;
+              if (tt && tt.createPolicy) {
+                if (!window.__cbpExecPolicy) {
+                  window.__cbpExecPolicy = tt.createPolicy('cbp-exec', { createScript: (s) => s });
+                }
+                src = window.__cbpExecPolicy.createScript(code);
+                report.policy = 'cbp-exec';
+              }
             } catch (e) {
-              return { error: e.message };
+              report.policyError = String(e && e.message || e);
+            }
+            try {
+              // await, so code that returns a Promise reports its value instead of
+              // serialising to `{}` — which reads exactly like "the code returned
+              // nothing" and sent me looking in the wrong place once already.
+              const out = await (0, eval)(src);
+              return { ok: true, value: out === undefined ? null : out, report };
+            } catch (e) {
+              const msg = String(e && e.message || e);
+              return {
+                ok: false,
+                error: msg,
+                report,
+                hint: /Trusted Type/i.test(msg)
+                  ? 'page enforces Trusted Types and refused the policy — needs chrome.userScripts (manifest change)'
+                  : (/Content Security Policy|unsafe-eval/i.test(msg)
+                      ? "the page's own CSP blocks eval — the page, not the extension"
+                      : undefined)
+              };
             }
           },
           args: [command.code]
         });
-        result = result[0]?.result;
+        result = result[0]?.result ?? { ok: false, error: 'no result from injected script' };
         break;
 
-      case 'select_model':
-        result = await chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          func: async (modelName) => {
-            const allBtns = Array.from(document.querySelectorAll('button'));
-            const debug = { totalButtons: allBtns.length, candidates: [] };
-
-            let dropdownBtn = null;
-            dropdownBtn = allBtns.find(b => b.className.includes('input-area-switch'));
-            if (dropdownBtn) debug.foundBy = 'input-area-switch';
-
-            if (!dropdownBtn) {
-              dropdownBtn = allBtns.find(b => b.textContent.trim().match(/^(Pro|Fast|Thinking)$/));
-              if (dropdownBtn) debug.foundBy = 'text-match';
-            }
-
-            if (!dropdownBtn) {
-              dropdownBtn = allBtns.find(b => b.parentElement?.className?.includes('pill-ui'));
-              if (dropdownBtn) debug.foundBy = 'pill-ui-parent';
-            }
-
-            if (!dropdownBtn) {
-              return { error: 'Model dropdown not found', debug, request: modelName };
-            }
-
-            debug.clickedButton = { class: dropdownBtn.className.substring(0, 50), text: dropdownBtn.textContent.trim() };
-            dropdownBtn.click();
-            await new Promise(r => setTimeout(r, 600));
-
-            const modelMap = { 'fast': 'Fast', 'thinking': 'Thinking', 'pro': 'Pro' };
-            const targetModel = modelMap[modelName.toLowerCase()] || modelName;
-
-            const options = document.querySelectorAll('[role="option"], [role="menuitem"], [role="listbox"] button, .mat-mdc-menu-item');
-            for (const opt of options) {
-              if (opt.textContent.includes(targetModel)) {
-                opt.click();
-                return { success: true, model: targetModel, debug, request: modelName };
-              }
-            }
-
-            const allClickables = document.querySelectorAll('button, div[role="option"], .mdc-list-item');
-            for (const el of allClickables) {
-              if (el.textContent.trim().startsWith(targetModel) && el !== dropdownBtn) {
-                el.click();
-                return { success: true, model: targetModel, debug, request: modelName };
-              }
-            }
-
-            return { error: 'Model option not found: ' + targetModel, debug, request: modelName };
-          },
-          args: [command.model || 'pro']
+      // Reload the extension itself, so a code change does not need a human to click
+      // Reload on the extensions page (or a full browser restart). Answering first is
+      // deliberate: chrome.runtime.reload() tears down this service worker, so any
+      // publish after it never leaves.
+      case 'reload_extension':
+        publish(TOPICS.response, {
+          action: 'reload_extension',
+          reloading: true,
+          version: chrome.runtime.getManifest().version,
+          id: command.id,
+          timestamp: Date.now()
         });
-        result = result[0]?.result;
+        setTimeout(() => chrome.runtime.reload(), 300);
+        return;
+
+      // Rewritten 2026-08-01. Two things were wrong with the old one: it looked for
+      // an English label on a page that renders in the user's language, and it used
+      // a synthetic click that this particular menu ignores. Now: find the switcher
+      // by aria-label in any of the languages seen, open it with a *trusted* click
+      // through the DevTools protocol, then pick the option the same way.
+      case 'select_model': {
+        const want = String(command.model || 'pro');
+        const findSwitcher = () => {
+          const btns = Array.from(document.querySelectorAll('button'));
+          const cls = (b) => (typeof b.className === 'string' ? b.className : '');
+          const aria = (b) => b.getAttribute('aria-label') || '';
+          let b = btns.find(x => cls(x).includes('input-area-switch'));
+          let how = b ? 'input-area-switch' : null;
+          if (!b) { b = btns.find(x => /โหมด|\bmode\b|モード|模式|모드/i.test(aria(x))); how = b ? 'aria-label-mode' : how; }
+          if (!b) { b = btns.find(x => /^Gemini\s*\w+/i.test(x.textContent.trim())); how = b ? 'text-gemini-prefix' : how; }
+          if (!b) { b = btns.find(x => /^(Pro|Fast|Thinking|Flash)$/.test(x.textContent.trim())); how = b ? 'text-match' : how; }
+          if (!b) return { error: 'switcher not found', totalButtons: btns.length };
+          const r = b.getBoundingClientRect();
+          return { how, x: r.x + r.width / 2, y: r.y + r.height / 2,
+                   text: b.textContent.trim().slice(0, 40), aria: aria(b).slice(0, 60) };
+        };
+
+        // A trusted click only lands if the window is actually frontmost — measured:
+        // same code, same coordinates, menu stayed shut while Brave was behind the
+        // terminal and opened the moment it was raised. Raise it ourselves so this
+        // does not quietly depend on where the human left the focus.
+        try { await chrome.windows.update(tab.windowId, { focused: true }); } catch (e) {}
+        await new Promise(r => setTimeout(r, 400));
+
+        let step = (await chrome.scripting.executeScript({
+          target: { tabId: tab.id }, world: 'MAIN', func: findSwitcher
+        }))[0]?.result;
+        if (!step || step.error) { result = { error: step?.error || 'switcher probe failed', debug: step }; break; }
+
+        await trustedClick(tab.id, Math.round(step.x), Math.round(step.y));
+        await new Promise(r => setTimeout(r, 1200));
+
+        const findOption = (target) => {
+          const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
+          const pool = Array.from(document.querySelectorAll(
+            '[role="option"],[role="menuitem"],[role="menuitemradio"],.mat-mdc-menu-item,.cdk-overlay-container button'
+          ));
+          // Gemini renamed everything and localises the descriptions: the live menu
+          // reads "3.5 Flash-Lite …", "3.5 Flash …", "3.1 Pro …" and a Thinking entry
+          // whose label is pure Thai. A bare substring of the caller's word matches
+          // the wrong row ("fast" matches nothing, "flash" matches Flash-Lite first),
+          // so map friendly names to patterns and try the specific ones first.
+          const ALIASES = {
+            'flash-lite': /Flash[-\s]?Lite/i,
+            'lite': /Flash[-\s]?Lite/i,
+            'fast': /\bFlash\b(?![-\s]?Lite)/i,
+            'flash': /\bFlash\b(?![-\s]?Lite)/i,
+            'pro': /\bPro\b/i,
+            'thinking': /Thinking|การคิดที่นานขึ้น|長考|长思考/i
+          };
+          const rx = ALIASES[String(target).toLowerCase()] || new RegExp(target, 'i');
+          const hit = pool.find(o => rx.test(norm(o.textContent)));
+          if (!hit) {
+            return { error: 'menu did not open or option missing', target,
+                     optionCount: pool.length,
+                     sample: pool.slice(0, 8).map(o => norm(o.textContent).slice(0, 40)) };
+          }
+          const r = hit.getBoundingClientRect();
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2, text: norm(hit.textContent).slice(0, 40) };
+        };
+
+        const opt = (await chrome.scripting.executeScript({
+          target: { tabId: tab.id }, world: 'MAIN', func: findOption, args: [want]
+        }))[0]?.result;
+        if (!opt || opt.error) { result = { error: opt?.error || 'option probe failed', switcher: step, debug: opt }; break; }
+
+        await trustedClick(tab.id, Math.round(opt.x), Math.round(opt.y));
+        await new Promise(r => setTimeout(r, 900));
+
+        // Do not report success from "we clicked" — read the switcher back.
+        const after = (await chrome.scripting.executeScript({
+          target: { tabId: tab.id }, world: 'MAIN', func: findSwitcher
+        }))[0]?.result;
+        result = {
+          requested: want, clicked: opt.text,
+          nowShowing: after?.text,
+          ok: !!after && after.text !== step.text,
+          switcher: { foundBy: step.how, was: step.text }
+        };
         break;
+      }
 
       case 'select_mode':
         // Select Gemini mode (Deep Research, Canvas, etc)
@@ -1556,6 +1663,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 // Enable side panel
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(console.error);
+
+// An MV3 service worker only runs when something starts it. Top-level connect()
+// below covers "the worker woke up", but nothing guarantees the worker wakes at
+// browser launch unless the extension registers a startup listener — so a fresh
+// browser could sit there with no MQTT client and no error anywhere.
+// Registering these makes Chrome start the worker itself; the bodies are almost
+// empty because the top-level code is what actually connects.
+chrome.runtime.onStartup.addListener(() => {
+  console.log('[Claude Browser Proxy] onStartup — worker started by the browser');
+  if (!isConnected) { try { connect(); } catch (e) { console.error(e); } }
+});
+chrome.runtime.onInstalled.addListener(() => {
+  console.log('[Claude Browser Proxy] onInstalled/reloaded');
+  if (!isConnected) { try { connect(); } catch (e) { console.error(e); } }
+});
 
 // Start
 console.log('[Claude Browser Proxy] v' + VERSION + ' Starting with MQTT.js...');

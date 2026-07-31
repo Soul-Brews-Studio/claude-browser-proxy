@@ -9,25 +9,36 @@
     "downloads",
     "sidePanel",
     "storage",
-    "tabs"
+    "tabs",
+    "debugger"
   ],
   "host_permissions": [
     "https://gemini.google.com/*",
     "https://www.facebook.com/messages/*",
-    "https://www.messenger.com/*"
+    "https://www.messenger.com/*",
+    "<all_urls>"
   ],
   "background": {
     "service_worker": "background.js"
   },
   "content_scripts": [
     {
-      "matches": ["https://gemini.google.com/*"],
-      "js": ["content.js"],
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_idle"
     },
     {
-      "matches": ["https://www.facebook.com/messages/*", "https://www.messenger.com/*"],
-      "js": ["messenger-content.js"],
+      "matches": [
+        "https://www.facebook.com/messages/*",
+        "https://www.messenger.com/*"
+      ],
+      "js": [
+        "messenger-content.js"
+      ],
       "run_at": "document_idle"
     }
   ],
