@@ -151,6 +151,17 @@ async function handleCommand(topic, command) {
   await broadcastLog('cmd', command);
 
   let result;
+  // NOTE(nexus 2026-07-31): `tab` must be declared OUTSIDE the try block.
+  // It was declared with `let` inside try (was line 464) but read at the end of the
+  // function (`tabId: tab?.id`) which sits AFTER the catch — a different block scope.
+  // That threw `ReferenceError: tab is not defined` *outside* the try/catch, so it was
+  // never caught and `publish(TOPICS.response, ...)` at the bottom never ran.
+  // `?.` does not help: optional chaining guards null/undefined *values*, not an
+  // unresolved *binding*. Every MQTT command that fell through to the second switch
+  // (get_url, get_text, screenshot, execute, select_model, chat, ...) went silent.
+  // The side panel never hit this — it publishes through chrome.runtime.onMessage
+  // ('publish_result'), a completely separate path.
+  let tab;
 
   try {
     // === TAB MANAGEMENT ACTIONS (don't require existing Gemini tab) ===
@@ -461,7 +472,7 @@ Use double newlines between timestamps!`;
     }
 
     // === RESOLVE TARGET TAB ===
-    let tab;
+    // (`let tab` moved to the top of the function — see NOTE there)
     if (command.tabId) {
       // Use specific tab if provided - simple and direct
       tab = await chrome.tabs.get(command.tabId);
