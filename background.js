@@ -515,7 +515,11 @@ Use double newlines between timestamps!`;
         },
         args: [tab.id]
       });
-    } else if (MESSENGER_ACTIONS.has(command.action)) {
+    } else if (command.tab === 'messenger' || MESSENGER_ACTIONS.has(command.action)) {
+      // `command.tab` lets a generic action (execute, get_html, screenshot…) run
+      // against Messenger instead of Gemini. Without it every non-Messenger action
+      // is pinned to a Gemini tab, so there was no way to inspect the Messenger DOM
+      // — which is exactly what is needed to fix a stale Messenger selector.
       // Find most recently active Messenger tab
       const messengerTabs = await chrome.tabs.query({
         url: ['https://www.facebook.com/messages/*', 'https://www.messenger.com/*']
@@ -542,7 +546,7 @@ Use double newlines between timestamps!`;
 
     if (!tab) throw new Error('No tab found');
 
-    if (MESSENGER_ACTIONS.has(command.action)) {
+    if (command.tab === 'messenger' || MESSENGER_ACTIONS.has(command.action)) {
       if (!tab.url?.includes('facebook.com/messages') && !tab.url?.includes('messenger.com')) {
         throw new Error('Tab is not Messenger. Please open facebook.com/messages or messenger.com');
       }
