@@ -804,6 +804,13 @@ Use double newlines between timestamps!`;
           // alone is a gate that fires on an empty screen.
           if (probe && !probe.generating && probe.text) {
             result = { done: true, waited_ms: Date.now() - started, length: probe.text.length, text: probe.text };
+            // Opt-in, not automatic: the archive listener turns every `answer` into
+            // a file, so publishing on each call would fill the vault with partials
+            // and duplicates. `archive:true` says "this one is the finished answer".
+            if (command.archive) {
+              publish(TOPICS.answer, { answer: probe.text, source: 'chatgpt', timestamp: Date.now() }, true);
+              result.archived = true;
+            }
             break;
           }
           await new Promise(r => setTimeout(r, 1500));
@@ -853,7 +860,35 @@ Use double newlines between timestamps!`;
           }
         });
         result = result[0]?.result ?? { error: 'no result' };
+        // Refuse to archive a half-written answer. Silently archiving the partial
+        // would be the worst outcome: a file that looks complete and is not.
+        if (command.archive && result && result.text) {
+          if (result.generating) {
+            result.archived = false;
+            result.archive_skipped = 'still generating — call gpt_wait, or retry when done';
+          } else {
+            publish(TOPICS.answer, { answer: result.text, source: 'chatgpt', timestamp: Date.now() }, true);
+            result.archived = true;
+          }
+        }
         break;
+
+      // Anything, from anywhere, into the archive. `gpt_wait --archive` covers
+      // ChatGPT and the Gemini path publishes on its own, but a page that neither
+      // of those understands (a docs page, an HN thread) still has text worth
+      // keeping — this is the seam for it, and it needs no site-specific code.
+      case 'to_oracle': {
+        const text = command.text;
+        if (!text || !String(text).trim()) { result = { error: 'text required' }; break; }
+        publish(TOPICS.answer, {
+          answer: String(text),
+          source: command.source || 'manual',
+          url: command.url || tab.url || '',
+          timestamp: Date.now()
+        }, true);
+        result = { archived: true, source: command.source || 'manual', length: String(text).length };
+        break;
+      }
 
       case 'get_videos':
         result = await chrome.scripting.executeScript({
