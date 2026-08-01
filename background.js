@@ -665,6 +665,196 @@ Use double newlines between timestamps!`;
         publish(TOPICS.state, result, false);
         break;
 
+      // DOM exploration that survives a strict CSP. `execute` needs eval and dies on
+      // any site without 'unsafe-eval' (chatgpt.com, news.ycombinator.com), but an
+      // action's own `func` is compiled by Chrome, never eval'd — so this works
+      // everywhere `execute` cannot, which is exactly when you most need to look
+      // around before writing a selector.
+      case 'query': {
+        const selector = command.selector || '*';
+        const limit = typeof command.limit === 'number' ? command.limit : 20;
+        const attrs = Array.isArray(command.attrs) ? command.attrs : [];
+        const textLen = typeof command.text_len === 'number' ? command.text_len : 80;
+        result = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          world: 'MAIN',
+          func: (selector, limit, attrs, textLen) => {
+            let nodes;
+            try {
+              nodes = Array.from(document.querySelectorAll(selector));
+            } catch (e) {
+              return { error: 'bad selector: ' + String(e && e.message || e), selector };
+            }
+            return {
+              selector,
+              total: nodes.length,          // total, not just what fits in `limit`
+              shown: Math.min(nodes.length, limit),
+              nodes: nodes.slice(0, limit).map((el, i) => {
+                const o = {
+                  i,
+                  tag: el.tagName.toLowerCase(),
+                  text: (el.innerText || el.textContent || '').trim().slice(0, textLen)
+                };
+                const cls = typeof el.className === 'string' ? el.className : '';
+                if (cls) o.class = cls.slice(0, 60);
+                if (el.id) o.id = el.id;
+                for (const a of attrs) {
+                  const v = el.getAttribute(a);
+                  if (v !== null) o[a] = String(v).slice(0, 80);
+                }
+                const r = el.getBoundingClientRect();
+                if (r.width || r.height) o.box = [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)];
+                return o;
+              })
+            };
+          },
+          args: [selector, limit, attrs, textLen]
+        });
+        result = result[0]?.result ?? { error: 'no result' };
+        break;
+      }
+
+      // ── ChatGPT ──────────────────────────────────────────────────────────
+      // Separate verbs rather than teaching `chat`/`get_response` a second site:
+      // those are load-bearing for Gemini and this is a different DOM entirely.
+      // Everything here runs through a compiled `func`, never eval, because
+      // chatgpt.com's CSP has no 'unsafe-eval' — the same wall `execute` hits.
+      // Composer is `#prompt-textarea`, a ProseMirror contenteditable, so the text
+      // has to be inserted the way a human would: focus, then execCommand, so the
+      // editor's own input handling runs. Assigning textContent leaves ChatGPT
+      // believing the box is still empty and the send button stays hidden.
+      case 'gpt_chat': {
+        const text = command.text || '';
+        if (!text) { result = { error: 'text required' }; break; }
+        result = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          world: 'MAIN',
+          func: async (text) => {
+            const box = document.querySelector('#prompt-textarea, [contenteditable="true"][role="textbox"]');
+            if (!box) return { error: 'composer not found' };
+            box.focus();
+            const ok = document.execCommand('insertText', false, text);
+            if (!ok) {
+              box.textContent = text;
+              box.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+            }
+            await new Promise(r => setTimeout(r, 350));
+            const typed = (box.innerText || '').trim();
+            if (!typed) return { error: 'text did not land in the composer', usedExecCommand: ok };
+
+            // Prefer the button when it appears — Enter is a fallback because some
+            // layouts treat it as newline.
+            const btn = document.querySelector('#composer-submit-button, [data-testid="send-button"], [data-testid="composer-send-button"]');
+            let how;
+            if (btn && !btn.disabled) { btn.click(); how = 'button'; }
+            else {
+              for (const type of ['keydown', 'keypress', 'keyup']) {
+                box.dispatchEvent(new KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+              }
+              how = 'enter';
+            }
+            await new Promise(r => setTimeout(r, 600));
+            return { sent: true, how, typed: typed.slice(0, 60), composerNowEmpty: !(box.innerText || '').trim() };
+          },
+          args: [text]
+        });
+        result = result[0]?.result ?? { error: 'no result' };
+        break;
+      }
+
+      case 'gpt_state':
+        result = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          world: 'MAIN',
+          func: () => {
+            const msgs = document.querySelectorAll('[data-message-author-role]');
+            // A stop button is the honest signal that generation is still running —
+            // "the last message is short" is not.
+            const stop = document.querySelector('[data-testid="stop-button"], button[aria-label*="Stop"]');
+            return { messages: msgs.length, generating: !!stop };
+          }
+        });
+        result = result[0]?.result ?? { error: 'no result' };
+        break;
+
+      // Stop a run that is not going anywhere. Reports whether the button was
+      // there at all, so "nothing happened" and "there was nothing to stop" stay
+      // distinguishable.
+      // Block until the answer is finished, instead of making the caller poll.
+      // Timeout is required in spirit: a wait with no deadline turns one stuck run
+      // into a stuck caller. On timeout it returns what it has *and says so* —
+      // a partial answer labelled complete is the failure this is meant to avoid.
+      case 'gpt_wait': {
+        const timeoutMs = typeof command.timeout === 'number' ? command.timeout : 120000;
+        const started = Date.now();
+        let last = null;
+        while (Date.now() - started < timeoutMs) {
+          const probe = (await chrome.scripting.executeScript({
+            target: { tabId: tab.id },
+            world: 'MAIN',
+            func: () => {
+              const all = Array.from(document.querySelectorAll('[data-message-author-role="assistant"]'));
+              const el = all[all.length - 1];
+              const stop = document.querySelector('[data-testid="stop-button"], button[aria-label*="Stop"]');
+              return { generating: !!stop, text: el ? (el.innerText || '').trim() : '', messages: document.querySelectorAll('[data-message-author-role]').length };
+            }
+          }))[0]?.result;
+          last = probe;
+          // Finished means: not generating AND there is something to show. Either
+          // alone is a gate that fires on an empty screen.
+          if (probe && !probe.generating && probe.text) {
+            result = { done: true, waited_ms: Date.now() - started, length: probe.text.length, text: probe.text };
+            break;
+          }
+          await new Promise(r => setTimeout(r, 1500));
+        }
+        if (!result || result.done !== true) {
+          result = {
+            done: false,
+            timed_out: true,
+            waited_ms: Date.now() - started,
+            still_generating: !!(last && last.generating),
+            partial: last ? last.text : '',
+            length: last ? last.text.length : 0
+          };
+        }
+        break;
+      }
+
+      case 'gpt_stop':
+        result = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          world: 'MAIN',
+          func: () => {
+            const b = document.querySelector('[data-testid="stop-button"], button[aria-label*="Stop"]');
+            if (!b) return { stopped: false, why: 'no stop button — nothing was generating' };
+            b.click();
+            return { stopped: true };
+          }
+        });
+        result = result[0]?.result ?? { error: 'no result' };
+        break;
+
+      case 'gpt_response':
+        result = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          world: 'MAIN',
+          func: () => {
+            const all = Array.from(document.querySelectorAll('[data-message-author-role="assistant"]'));
+            if (!all.length) return { error: 'no assistant message yet', messages: document.querySelectorAll('[data-message-author-role]').length };
+            const last = all[all.length - 1];
+            const stop = document.querySelector('[data-testid="stop-button"], button[aria-label*="Stop"]');
+            return {
+              index: all.length - 1,
+              generating: !!stop,          // report it; do not pretend a partial answer is final
+              text: (last.innerText || '').trim(),
+              length: (last.innerText || '').trim().length
+            };
+          }
+        });
+        result = result[0]?.result ?? { error: 'no result' };
+        break;
+
       case 'get_videos':
         result = await chrome.scripting.executeScript({
           target: { tabId: tab.id },
