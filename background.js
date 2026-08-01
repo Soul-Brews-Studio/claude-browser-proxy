@@ -75,6 +75,146 @@ async function trustedClick(tabId, x, y) {
 // extension for the trusted clicks, and it does work.
 // Cost: the "is being debugged" banner appears while attached, so attach for the
 // call and detach in a finally.
+// Shared by `record_video` and `capture_url`. handleCommand publishes its result
+// and returns nothing, so calling it recursively would hand back undefined and
+// emit a second response on the bus — checked before writing it that way.
+async function recordTabVideo(tabId, idx, seconds, save, name) {
+        let out = await chrome.scripting.executeScript({
+    target: { tabId },
+    world: 'MAIN',
+    func: async (idx, seconds) => {
+      const v = document.querySelectorAll('video')[idx];
+      if (!v) return { error: 'no video at index ' + idx };
+      if (typeof v.captureStream !== 'function') return { error: 'captureStream not supported on this element' };
+      let stream;
+      try { stream = v.captureStream(); }
+      catch (e) { return { error: 'captureStream failed: ' + String(e && e.message || e) }; }
+      const tracks = stream.getTracks().map(t => t.kind);
+      if (!tracks.length) return { error: 'stream has no tracks', tracks };
+
+      const pick = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']
+        .find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
+      if (!pick) return { error: 'no supported webm mime type' };
+
+      const chunks = [];
+      const rec = new MediaRecorder(stream, { mimeType: pick });
+      rec.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+      const stopped = new Promise(r => { rec.onstop = r; });
+      rec.start();
+
+      const wasPaused = v.paused;
+      // A video that is scrolled off-screen is composited lazily, so
+      // captureStream emits almost nothing — the first attempt recorded 32
+      // frames over 8 seconds while currentTime advanced the full 8. Bring it
+      // into view first, and count real frames so the caller can tell a thin
+      // recording from a full one instead of trusting wall-clock seconds.
+      try { v.scrollIntoView({ block: 'center' }); } catch (e) {}
+
+      // captureStream stops emitting at a loop point. Three measurements agree:
+      // an 11.1s clip entered at 9.2s gave 1.97s; a 10.0s clip entered at 6.3s
+      // gave 3.78s; a 27-minute clip that never wrapped gave the full 7.93s.
+      // Each capture ended exactly where the video restarted.
+      // So when the clip is shorter than the request, rewind and turn looping off
+      // — then the whole thing records instead of whatever tail was left.
+      const dur = Number.isFinite(v.duration) ? v.duration : null;
+      const wholeClip = dur !== null && dur > 0 && dur <= seconds;
+      const hadLoop = v.loop;
+      if (wholeClip) {
+        v.loop = false;
+        try { v.currentTime = 0; } catch (e) {}
+        await new Promise(r => setTimeout(r, 250));
+      }
+
+      if (wasPaused || v.paused) { try { await v.play(); } catch (e) { /* autoplay policy */ } }
+      const startedAt = v.currentTime;
+      let frames = 0;
+      const tick = () => { frames++; if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(tick); };
+      if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(tick);
+      // Stop at the clip's natural end instead of a wall-clock guess.
+      const deadline = Date.now() + seconds * 1000;
+      await new Promise(done => {
+        const check = () => {
+          if (Date.now() >= deadline) return done();
+          if (wholeClip && (v.ended || v.currentTime >= dur - 0.05)) return done();
+          setTimeout(check, 200);
+        };
+        check();
+      });
+      rec.stop();
+      await stopped;
+      if (wholeClip) v.loop = hadLoop;
+      if (wasPaused) v.pause();
+
+      const blob = new Blob(chunks, { type: pick });
+      if (!blob.size) return { error: 'recorded 0 bytes — the element may not have been playing', wasPaused, tracks };
+      // Shipping a video through the message bus is the wrong seam: a 720x720
+      // clip timed out twice at 60s and 120s while the recording itself
+      // succeeded. `save:true` writes it to the browser's download folder and
+      // sends back only the facts about it.
+      // An <a download> clicked from injected script has no user gesture, so
+      // the browser drops it without a word — tried it, nothing appeared in
+      // ~/Downloads and no error anywhere. chrome.downloads (background, has
+      // the permission) needs no gesture, so the page hands the data up and
+      // the background writes it. Either way the bytes never touch MQTT.
+      const dataUrl = await new Promise(k => { const f = new FileReader(); f.onload = () => k(f.result); f.readAsDataURL(blob); });
+      return {
+        index: idx, seconds, tracks, mime: pick,
+        bytes: blob.size,
+        // `frames` counts what the element *rendered*, not what was encoded. A
+        // hidden tab fires no requestVideoFrameCallback at all, so it reads 0
+        // while the recorder still produces megabytes — measured, 1.8 MB at
+        // frames=0. Trust `bytes`; count frames in the file if it matters.
+        renderedFrames: frames,
+        renderedFps: Math.round((frames / seconds) * 10) / 10,
+        wholeClip, clipDuration: dur,
+        // MediaRecorder writes a streaming webm with no duration in the
+        // header — ffprobe reports ~1s regardless. Frame count is the honest
+        // measure; remux with `ffmpeg -fflags +genpts -c copy` to fix the box.
+        note: 'webm duration header is unreliable — count frames',
+        from: Math.round(startedAt * 10) / 10,
+        to: Math.round(v.currentTime * 10) / 10,
+        width: v.videoWidth, height: v.videoHeight,
+        dataUrl
+      };
+    },
+    args: [idx, seconds]
+  });
+  const rec = out[0]?.result ?? { error: 'no result' };
+  if (rec && rec.dataUrl && save) {
+    const filename = (name || ('capture-' + Date.now())) + '.webm';
+    try {
+      const dlId = await chrome.downloads.download({ url: rec.dataUrl, filename, saveAs: false });
+      delete rec.dataUrl;              // keep the payload out of the response
+      rec.downloadId = dlId;
+      // "I called download()" is not "a file exists". Two downloads sat at
+      // state:in_progress with bytesReceived == totalBytes and no filename,
+      // because the extension was reloaded moments after they started — the
+      // reload takes the owner down with it, silently. Wait for the real state
+      // and report the path the browser chose, or say it never finished.
+      const deadline2 = Date.now() + 30000;
+      let final = null;
+      while (Date.now() < deadline2) {
+        const [d] = await chrome.downloads.search({ id: dlId });
+        if (d && (d.state === 'complete' || d.state === 'interrupted')) { final = d; break; }
+        await new Promise(r => setTimeout(r, 400));
+      }
+      if (final && final.state === 'complete') {
+        rec.savedAs = final.filename; rec.saveState = 'complete';
+      } else {
+        rec.savedAs = null; rec.requestedName = filename;
+        rec.saveState = final ? final.state : 'still in_progress after 30s';
+        rec.save_error = (final && final.error) || 'download did not finish';
+      }
+    } catch (e) {
+      delete rec.dataUrl;
+      rec.savedAs = null;
+      rec.save_error = String(e && e.message || e);   // say it, do not drop it
+    }
+  }
+  return rec;
+
+}
+
 async function execViaDebugger(tabId, code) {
   if (!chrome.debugger) return { available: false, why: 'chrome.debugger not present' };
   const target = { tabId };
@@ -990,103 +1130,93 @@ Use double newlines between timestamps!`;
         break;
       }
 
+      // Downloads left at in_progress with all bytes received block later ones.
+      // Cancel + erase clears the queue; both are reported per id so a partial
+      // cleanup is visible instead of looking like a clean sweep.
+      case 'download_cleanup': {
+        const stuck = (await chrome.downloads.search({ state: 'in_progress' }));
+        const done = [];
+        for (const d of stuck) {
+          const row = { id: d.id, bytes: d.bytesReceived };
+          try { await chrome.downloads.cancel(d.id); row.cancelled = true; }
+          catch (e) { row.cancelled = false; row.error = String(e && e.message || e); }
+          try { await chrome.downloads.erase({ id: d.id }); row.erased = true; }
+          catch (e) { row.erased = false; }
+          done.push(row);
+        }
+        result = { found: stuck.length, cleared: done };
+        break;
+      }
+
       case 'download_status': {
+        // NOT `command.id` — the client stamps every command with an `id` for
+        // correlation, so reading it here turned "list recent downloads" into
+        // downloads.search({id: NaN}) and threw. A parameter name shared with the
+        // envelope is a collision waiting to happen.
         const items = await chrome.downloads.search(
-          command.id ? { id: Number(command.id) } : { limit: 5, orderBy: ['-startTime'] }
+          command.download_id ? { id: Number(command.download_id) } : { limit: 8, orderBy: ['-startTime'] }
         );
         result = { count: items.length, items: items.map(d => ({
           id: d.id, filename: d.filename, state: d.state, error: d.error,
-          bytes: d.bytesReceived, total: d.totalBytes, exists: d.exists, url: (d.url||'').slice(0,40)
+          // `danger` and `paused` are why a download can sit at bytes == total
+          // with no filename: fully received, waiting on a decision.
+          danger: d.danger, paused: d.paused, canResume: d.canResume,
+          bytes: d.bytesReceived, total: d.totalBytes, exists: d.exists,
+          mime: d.mime, url: (d.url||'').slice(0,30)
         })) };
+        break;
+      }
+
+      // One shot: a URL in, a file on disk out. Opens (or reuses) a tab, waits for
+      // load, picks the biggest video that has actually decoded a frame, then
+      // records and saves. Every step that can silently do nothing reports what it
+      // saw — an empty result here would otherwise be indistinguishable from
+      // "that page has no video".
+      case 'capture_url': {
+        const url = command.url;
+        if (!url) { result = { error: 'url required' }; break; }
+        const seconds = Math.min(typeof command.seconds === 'number' ? command.seconds : 10, 60);
+        const settle = typeof command.settle === 'number' ? command.settle : 6000;
+        const steps = [];
+
+        const existing = (await chrome.tabs.query({})).find(t => t.url === url);
+        let target = existing;
+        if (target) { steps.push('reused tab ' + target.id); }
+        else {
+          target = await chrome.tabs.create({ url, active: true });
+          steps.push('opened tab ' + target.id);
+          await navigateAndWait(target.id, url, 30000).catch(e => steps.push('load wait: ' + e.message));
+        }
+        await chrome.tabs.update(target.id, { active: true });
+        try { await chrome.windows.update(target.windowId, { focused: true }); } catch (e) {}
+        // Give the player time to attach a source; readyState is the gate, not a hope.
+        await new Promise(r => setTimeout(r, settle));
+
+        const pick = (await chrome.scripting.executeScript({
+          target: { tabId: target.id }, world: 'MAIN',
+          func: () => {
+            const vs = Array.from(document.querySelectorAll('video'));
+            const ready = vs.map((v, i) => ({ i, w: v.videoWidth, h: v.videoHeight, rs: v.readyState, dur: v.duration }))
+                            .filter(x => x.rs >= 2 && x.w > 0);
+            ready.sort((a, b) => (b.w * b.h) - (a.w * a.h));
+            return { videos: vs.length, ready: ready.length, chosen: ready[0] || null, all: ready.slice(0, 5) };
+          }
+        }))[0]?.result;
+        steps.push(`videos=${pick?.videos} ready=${pick?.ready}`);
+        if (!pick || !pick.chosen) {
+          result = { error: 'no playable video on that page', url, steps, detail: pick };
+          break;
+        }
+
+        const rec = await recordTabVideo(target.id, pick.chosen.i, seconds, true, command.name || null);
+        result = { url, steps, chose: pick.chosen, recording: rec };
         break;
       }
 
       case 'record_video': {
         const idx = typeof command.index === 'number' ? command.index : 0;
         const seconds = Math.min(typeof command.seconds === 'number' ? command.seconds : 8, 60);
-        result = await chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          world: 'MAIN',
-          func: async (idx, seconds) => {
-            const v = document.querySelectorAll('video')[idx];
-            if (!v) return { error: 'no video at index ' + idx };
-            if (typeof v.captureStream !== 'function') return { error: 'captureStream not supported on this element' };
-            let stream;
-            try { stream = v.captureStream(); }
-            catch (e) { return { error: 'captureStream failed: ' + String(e && e.message || e) }; }
-            const tracks = stream.getTracks().map(t => t.kind);
-            if (!tracks.length) return { error: 'stream has no tracks', tracks };
-
-            const pick = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']
-              .find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
-            if (!pick) return { error: 'no supported webm mime type' };
-
-            const chunks = [];
-            const rec = new MediaRecorder(stream, { mimeType: pick });
-            rec.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
-            const stopped = new Promise(r => { rec.onstop = r; });
-            rec.start();
-
-            const wasPaused = v.paused;
-            // A video that is scrolled off-screen is composited lazily, so
-            // captureStream emits almost nothing — the first attempt recorded 32
-            // frames over 8 seconds while currentTime advanced the full 8. Bring it
-            // into view first, and count real frames so the caller can tell a thin
-            // recording from a full one instead of trusting wall-clock seconds.
-            try { v.scrollIntoView({ block: 'center' }); } catch (e) {}
-            if (wasPaused) { try { await v.play(); } catch (e) { /* autoplay policy */ } }
-            const startedAt = v.currentTime;
-            let frames = 0;
-            const tick = () => { frames++; if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(tick); };
-            if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(tick);
-            await new Promise(r => setTimeout(r, seconds * 1000));
-            rec.stop();
-            await stopped;
-            if (wasPaused) v.pause();
-
-            const blob = new Blob(chunks, { type: pick });
-            if (!blob.size) return { error: 'recorded 0 bytes — the element may not have been playing', wasPaused, tracks };
-            // Shipping a video through the message bus is the wrong seam: a 720x720
-            // clip timed out twice at 60s and 120s while the recording itself
-            // succeeded. `save:true` writes it to the browser's download folder and
-            // sends back only the facts about it.
-            // An <a download> clicked from injected script has no user gesture, so
-            // the browser drops it without a word — tried it, nothing appeared in
-            // ~/Downloads and no error anywhere. chrome.downloads (background, has
-            // the permission) needs no gesture, so the page hands the data up and
-            // the background writes it. Either way the bytes never touch MQTT.
-            const dataUrl = await new Promise(k => { const f = new FileReader(); f.onload = () => k(f.result); f.readAsDataURL(blob); });
-            return {
-              index: idx, seconds, tracks, mime: pick,
-              bytes: blob.size,
-              frames,                                    // real frames seen by the element
-              fps: Math.round((frames / seconds) * 10) / 10,
-              // MediaRecorder writes a streaming webm with no duration in the
-              // header — ffprobe reports ~1s regardless. Frame count is the honest
-              // measure; remux with `ffmpeg -fflags +genpts -c copy` to fix the box.
-              note: 'webm duration header is unreliable — count frames',
-              from: Math.round(startedAt * 10) / 10,
-              to: Math.round(v.currentTime * 10) / 10,
-              width: v.videoWidth, height: v.videoHeight,
-              dataUrl
-            };
-          },
-          args: [idx, seconds]
-        });
-        const rec = result[0]?.result ?? { error: 'no result' };
-        if (rec && rec.dataUrl && command.save) {
-          const filename = (command.name || ('capture-' + Date.now())) + '.webm';
-          try {
-            const dlId = await chrome.downloads.download({ url: rec.dataUrl, filename, saveAs: false });
-            delete rec.dataUrl;              // keep the payload out of the response
-            rec.savedAs = filename; rec.downloadId = dlId;
-          } catch (e) {
-            delete rec.dataUrl;
-            rec.savedAs = null;
-            rec.save_error = String(e && e.message || e);   // say it, do not drop it
-          }
-        }
-        result = rec;
+        result = await recordTabVideo(tab.id, idx, seconds, !!command.save, command.name || null);
         break;
       }
 
