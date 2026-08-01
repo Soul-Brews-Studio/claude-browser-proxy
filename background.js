@@ -626,6 +626,68 @@ Use double newlines between timestamps!`;
         result = { videos: result[0]?.result };
         break;
 
+      // Gemini's generated images live behind `blob:` URLs, and fetching one from
+      // the page fails — measured 2026-08-01: "Failed to fetch", the URL is already
+      // revoked by the time we ask. The image is decoded in the DOM though, so draw
+      // it to a canvas and export from there. Same-origin blobs do not taint it.
+      // Defaults to JPEG because a 1024x559 PNG came back at 1.58 MB over MQTT.
+      case 'get_images': {
+        const mime = command.format === 'png' ? 'image/png' : 'image/jpeg';
+        const quality = typeof command.quality === 'number' ? command.quality : 0.92;
+        const withData = command.data !== false;
+        const minWidth = typeof command.min_width === 'number' ? command.min_width : 200;
+        const scope = command.scope === 'all' ? 'all' : 'last';
+
+        result = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          world: 'MAIN',
+          func: (mime, quality, withData, minWidth, scope) => {
+            const responses = Array.from(document.querySelectorAll('model-response'));
+            const roots = scope === 'all' || responses.length === 0
+              ? [document]
+              : [responses[responses.length - 1]];
+            const seen = new Set();
+            const imgs = [];
+            for (const root of roots) {
+              for (const img of root.querySelectorAll('img')) {
+                const src = img.currentSrc || img.src || '';
+                if (!src || seen.has(src)) continue;
+                if (img.naturalWidth < minWidth) continue;   // skip icons/avatars
+                seen.add(src);
+                imgs.push(img);
+              }
+            }
+            return imgs.map((img, i) => {
+              const out = {
+                index: i,
+                width: img.naturalWidth,
+                height: img.naturalHeight,
+                alt: (img.alt || '').slice(0, 80),
+                src_kind: img.src.startsWith('blob:') ? 'blob' : 'url'
+              };
+              if (!withData) return out;
+              try {
+                const c = document.createElement('canvas');
+                c.width = img.naturalWidth;
+                c.height = img.naturalHeight;
+                c.getContext('2d').drawImage(img, 0, 0);
+                out.dataUrl = c.toDataURL(mime, quality);
+                out.bytes = out.dataUrl.length;
+              } catch (e) {
+                // A tainted canvas throws here; say which image and why rather than
+                // dropping it from the list, which would read as "there was no image".
+                out.error = String(e && e.message || e);
+              }
+              return out;
+            });
+          },
+          args: [mime, quality, withData, minWidth, scope]
+        });
+        const images = result[0]?.result ?? [];
+        result = { count: images.length, format: mime, scope, images };
+        break;
+      }
+
       case 'click':
         result = await chrome.scripting.executeScript({
           target: { tabId: tab.id },
