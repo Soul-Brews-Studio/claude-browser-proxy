@@ -10,7 +10,8 @@
     "sidePanel",
     "storage",
     "tabs",
-    "debugger"
+    "debugger",
+    "userScripts"
   ],
   "host_permissions": [
     "https://gemini.google.com/*",

@@ -60,6 +60,32 @@ async function trustedClick(tabId, x, y) {
   }
 }
 
+// Last resort for `execute`: some sites block eval outright in their CSP
+// (news.ycombinator.com has no 'unsafe-eval'), so MAIN cannot turn a string into
+// code no matter what we do there. chrome.userScripts is the MV3-sanctioned path
+// for exactly this — the USER_SCRIPT world is not bound by the page's CSP, and
+// the code is compiled at injection instead of being eval'd inside the page.
+// Availability is checked at call time: the permission alone is not enough on
+// newer Chrome, where the user must also allow user scripts for the extension.
+async function execViaUserScripts(tabId, code) {
+  if (!chrome.userScripts || typeof chrome.userScripts.execute !== 'function') {
+    return { available: false, why: 'chrome.userScripts.execute not present — permission missing, or user scripts not allowed for this extension' };
+  }
+  try {
+    const res = await chrome.userScripts.execute({
+      target: { tabId },
+      world: 'USER_SCRIPT',
+      js: [{ code: 'return (async () => { return (' + code + '); })();' }]
+    });
+    const r = res && res[0];
+    if (r && r.error) return { available: true, ok: false, error: String(r.error) };
+    const v = r ? r.result : undefined;
+    return { available: true, ok: true, value: v === undefined ? null : v };
+  } catch (e) {
+    return { available: true, ok: false, error: String(e && e.message || e) };
+  }
+}
+
 // Connect to MQTT broker with LWT
 function connect() {
   console.log('[MQTT] Connecting to', MQTT_URL);
@@ -515,6 +541,25 @@ Use double newlines between timestamps!`;
         },
         args: [tab.id]
       });
+    } else if (command.tabId || (command.tab && command.tab !== 'messenger')) {
+      // Any site, not just Gemini. Two selectors:
+      //   {"tabId": 123}        exact tab, from list_tabs
+      //   {"tab": "example.com"} substring of the URL, most recently used wins
+      //   {"tab": "active"}      whatever the human is looking at
+      // Host access is already `<all_urls>`, so chrome.scripting reaches these.
+      if (command.tabId) {
+        tab = await chrome.tabs.get(Number(command.tabId));
+      } else if (command.tab === 'active') {
+        [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      } else {
+        const all = await chrome.tabs.query({});
+        const hits = all.filter(t => (t.url || '').includes(command.tab));
+        hits.sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+        tab = hits[0];
+      }
+      // Fail loudly. Falling back to "some other tab" would run the caller's code
+      // somewhere they did not ask for, which is worse than not running it.
+      if (!tab) throw new Error('No tab matches ' + JSON.stringify(command.tabId || command.tab));
     } else if (command.tab === 'messenger' || MESSENGER_ACTIONS.has(command.action)) {
       // `command.tab` lets a generic action (execute, get_html, screenshot…) run
       // against Messenger instead of Gemini. Without it every non-Messenger action
@@ -546,7 +591,11 @@ Use double newlines between timestamps!`;
 
     if (!tab) throw new Error('No tab found');
 
-    if (command.tab === 'messenger' || MESSENGER_ACTIONS.has(command.action)) {
+    const explicitTab = !!(command.tabId || (command.tab && command.tab !== 'messenger'));
+    if (explicitTab) {
+      // The caller named the tab. Do not second-guess which site it should be —
+      // that check exists to stop an *implicit* Gemini lookup landing elsewhere.
+    } else if (command.tab === 'messenger' || MESSENGER_ACTIONS.has(command.action)) {
       if (!tab.url?.includes('facebook.com/messages') && !tab.url?.includes('messenger.com')) {
         throw new Error('Tab is not Messenger. Please open facebook.com/messages or messenger.com');
       }
@@ -951,6 +1000,19 @@ Use double newlines between timestamps!`;
           args: [command.code]
         });
         result = result[0]?.result ?? { ok: false, error: 'no result from injected script' };
+        // MAIN refused (page CSP forbids eval). Try the user-script world before
+        // giving up, and report which route produced the answer either way — a
+        // result with no provenance is a result you cannot reason about later.
+        if (result && result.ok === false && /Content Security Policy|unsafe-eval|Trusted Type/i.test(String(result.error || ''))) {
+          const viaUS = await execViaUserScripts(tab.id, command.code);
+          if (viaUS.available && viaUS.ok) {
+            result = { ok: true, value: viaUS.value, via: 'userScripts' };
+          } else {
+            result = { ...result, via: 'main', fallback: viaUS };
+          }
+        } else if (result && result.ok) {
+          result.via = 'main';
+        }
         break;
 
       // Reload the extension itself, so a code change does not need a human to click
