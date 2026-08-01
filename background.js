@@ -67,6 +67,40 @@ async function trustedClick(tabId, x, y) {
 // the code is compiled at injection instead of being eval'd inside the page.
 // Availability is checked at call time: the permission alone is not enough on
 // newer Chrome, where the user must also allow user scripts for the extension.
+// The DevTools protocol is not bound by the page's CSP, so Runtime.evaluate runs
+// where eval cannot. Measured 2026-08-01: Brave 151 grants the `userScripts`
+// permission (it is in active_permissions and granted_permissions) but never
+// exposes `chrome.userScripts` — the API is simply not implemented, so that
+// fallback can never fire here. `debugger` is already a permission of this
+// extension for the trusted clicks, and it does work.
+// Cost: the "is being debugged" banner appears while attached, so attach for the
+// call and detach in a finally.
+async function execViaDebugger(tabId, code) {
+  if (!chrome.debugger) return { available: false, why: 'chrome.debugger not present' };
+  const target = { tabId };
+  let attached = false;
+  try {
+    await chrome.debugger.attach(target, '1.3');
+    attached = true;
+    const res = await chrome.debugger.sendCommand(target, 'Runtime.evaluate', {
+      expression: code,
+      awaitPromise: true,
+      returnByValue: true,
+      userGesture: true
+    });
+    if (res && res.exceptionDetails) {
+      return { available: true, ok: false, error: res.exceptionDetails.text || 'evaluation threw',
+               detail: res.exceptionDetails.exception && res.exceptionDetails.exception.description };
+    }
+    const v = res && res.result ? res.result.value : undefined;
+    return { available: true, ok: true, value: v === undefined ? null : v };
+  } catch (e) {
+    return { available: true, ok: false, error: String(e && e.message || e) };
+  } finally {
+    if (attached) { try { await chrome.debugger.detach(target); } catch (e) {} }
+  }
+}
+
 async function execViaUserScripts(tabId, code) {
   if (!chrome.userScripts || typeof chrome.userScripts.execute !== 'function') {
     return { available: false, why: 'chrome.userScripts.execute not present — permission missing, or user scripts not allowed for this extension' };
@@ -890,19 +924,201 @@ Use double newlines between timestamps!`;
         break;
       }
 
+      // The old version returned only `src`/`<source>`, which is empty on every
+      // MSE player — Facebook, YouTube, most modern video — and an empty string
+      // reads as "no video here" when there are two playing on screen. Report what
+      // is actually knowable: the poster (a normal URL), the media dimensions, how
+      // the bytes arrive, and whether a frame can be grabbed.
       case 'get_videos':
         result = await chrome.scripting.executeScript({
           target: { tabId: tab.id },
-          func: () => {
-            const videos = Array.from(document.querySelectorAll('video'));
-            return videos.map(v => ({
-              src: v.src || v.currentSrc,
-              sources: Array.from(v.querySelectorAll('source')).map(s => s.src)
-            }));
-          }
+          world: 'MAIN',
+          func: () => Array.from(document.querySelectorAll('video')).map((v, i) => {
+            const src = v.src || v.currentSrc || '';
+            let delivery = 'none';
+            if (v.srcObject) delivery = 'srcObject';
+            else if (src.startsWith('blob:')) delivery = 'mse-or-blob';   // no downloadable URL
+            else if (src) delivery = 'direct-url';
+            return {
+              index: i,
+              delivery,
+              src,                                   // '' is normal for MSE — not an error
+              sources: Array.from(v.querySelectorAll('source')).map(s => s.src),
+              poster: v.poster || '',                // usually a plain CDN URL, fetchable
+              duration: Number.isFinite(v.duration) ? Math.round(v.duration * 10) / 10 : null,
+              currentTime: Math.round(v.currentTime * 10) / 10,
+              width: v.videoWidth, height: v.videoHeight,
+              paused: v.paused, muted: v.muted,
+              readyState: v.readyState,              // >=2 means a frame can be captured
+              canGrabFrame: v.readyState >= 2 && v.videoWidth > 0
+            };
+          })
         });
-        result = { videos: result[0]?.result };
+        result = { count: (result[0]?.result || []).length, videos: result[0]?.result };
         break;
+
+      // A still out of a playing video. MSE means there is no file to download,
+      // but the decoded frame is right there in the element, and canvas can read
+      // it — the same trick that got Gemini's images out from behind a blob URL.
+      // Cross-origin video taints the canvas; that throws, and it is reported.
+      // MSE means there is no file to download. What is still possible is recording
+      // the player's own output: captureStream() taps the decoded stream and
+      // MediaRecorder writes it to a webm. It runs in real time — asking for 10
+      // seconds costs 10 seconds — so the deadline is the caller's, not a guess.
+      // Not a download of the original file: it is a re-encode of what played,
+      // at whatever size the element is playing, and only what plays while we watch.
+      // Ask the downloads API what actually happened. "I called download()" and
+      // "a file exists" are different claims, and the first one is what the last
+      // attempt reported while nothing landed on disk.
+      // What this extension can actually do right now, asked of the runtime rather
+      // than inferred from the manifest. A permission in the manifest is a request;
+      // whether the API object exists is the answer.
+      case 'caps': {
+        const m = chrome.runtime.getManifest();
+        result = {
+          version: m.version,
+          permissions: m.permissions,
+          userScripts: {
+            present: typeof chrome.userScripts !== 'undefined',
+            keys: typeof chrome.userScripts !== 'undefined' ? Object.keys(chrome.userScripts) : [],
+            hasExecute: !!(chrome.userScripts && typeof chrome.userScripts.execute === 'function')
+          },
+          debugger: typeof chrome.debugger !== 'undefined',
+          downloads: typeof chrome.downloads !== 'undefined',
+          scripting: typeof chrome.scripting !== 'undefined'
+        };
+        break;
+      }
+
+      case 'download_status': {
+        const items = await chrome.downloads.search(
+          command.id ? { id: Number(command.id) } : { limit: 5, orderBy: ['-startTime'] }
+        );
+        result = { count: items.length, items: items.map(d => ({
+          id: d.id, filename: d.filename, state: d.state, error: d.error,
+          bytes: d.bytesReceived, total: d.totalBytes, exists: d.exists, url: (d.url||'').slice(0,40)
+        })) };
+        break;
+      }
+
+      case 'record_video': {
+        const idx = typeof command.index === 'number' ? command.index : 0;
+        const seconds = Math.min(typeof command.seconds === 'number' ? command.seconds : 8, 60);
+        result = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          world: 'MAIN',
+          func: async (idx, seconds) => {
+            const v = document.querySelectorAll('video')[idx];
+            if (!v) return { error: 'no video at index ' + idx };
+            if (typeof v.captureStream !== 'function') return { error: 'captureStream not supported on this element' };
+            let stream;
+            try { stream = v.captureStream(); }
+            catch (e) { return { error: 'captureStream failed: ' + String(e && e.message || e) }; }
+            const tracks = stream.getTracks().map(t => t.kind);
+            if (!tracks.length) return { error: 'stream has no tracks', tracks };
+
+            const pick = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']
+              .find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
+            if (!pick) return { error: 'no supported webm mime type' };
+
+            const chunks = [];
+            const rec = new MediaRecorder(stream, { mimeType: pick });
+            rec.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+            const stopped = new Promise(r => { rec.onstop = r; });
+            rec.start();
+
+            const wasPaused = v.paused;
+            // A video that is scrolled off-screen is composited lazily, so
+            // captureStream emits almost nothing — the first attempt recorded 32
+            // frames over 8 seconds while currentTime advanced the full 8. Bring it
+            // into view first, and count real frames so the caller can tell a thin
+            // recording from a full one instead of trusting wall-clock seconds.
+            try { v.scrollIntoView({ block: 'center' }); } catch (e) {}
+            if (wasPaused) { try { await v.play(); } catch (e) { /* autoplay policy */ } }
+            const startedAt = v.currentTime;
+            let frames = 0;
+            const tick = () => { frames++; if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(tick); };
+            if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(tick);
+            await new Promise(r => setTimeout(r, seconds * 1000));
+            rec.stop();
+            await stopped;
+            if (wasPaused) v.pause();
+
+            const blob = new Blob(chunks, { type: pick });
+            if (!blob.size) return { error: 'recorded 0 bytes — the element may not have been playing', wasPaused, tracks };
+            // Shipping a video through the message bus is the wrong seam: a 720x720
+            // clip timed out twice at 60s and 120s while the recording itself
+            // succeeded. `save:true` writes it to the browser's download folder and
+            // sends back only the facts about it.
+            // An <a download> clicked from injected script has no user gesture, so
+            // the browser drops it without a word — tried it, nothing appeared in
+            // ~/Downloads and no error anywhere. chrome.downloads (background, has
+            // the permission) needs no gesture, so the page hands the data up and
+            // the background writes it. Either way the bytes never touch MQTT.
+            const dataUrl = await new Promise(k => { const f = new FileReader(); f.onload = () => k(f.result); f.readAsDataURL(blob); });
+            return {
+              index: idx, seconds, tracks, mime: pick,
+              bytes: blob.size,
+              frames,                                    // real frames seen by the element
+              fps: Math.round((frames / seconds) * 10) / 10,
+              // MediaRecorder writes a streaming webm with no duration in the
+              // header — ffprobe reports ~1s regardless. Frame count is the honest
+              // measure; remux with `ffmpeg -fflags +genpts -c copy` to fix the box.
+              note: 'webm duration header is unreliable — count frames',
+              from: Math.round(startedAt * 10) / 10,
+              to: Math.round(v.currentTime * 10) / 10,
+              width: v.videoWidth, height: v.videoHeight,
+              dataUrl
+            };
+          },
+          args: [idx, seconds]
+        });
+        const rec = result[0]?.result ?? { error: 'no result' };
+        if (rec && rec.dataUrl && command.save) {
+          const filename = (command.name || ('capture-' + Date.now())) + '.webm';
+          try {
+            const dlId = await chrome.downloads.download({ url: rec.dataUrl, filename, saveAs: false });
+            delete rec.dataUrl;              // keep the payload out of the response
+            rec.savedAs = filename; rec.downloadId = dlId;
+          } catch (e) {
+            delete rec.dataUrl;
+            rec.savedAs = null;
+            rec.save_error = String(e && e.message || e);   // say it, do not drop it
+          }
+        }
+        result = rec;
+        break;
+      }
+
+      case 'grab_frame': {
+        const idx = typeof command.index === 'number' ? command.index : 0;
+        const mime = command.format === 'png' ? 'image/png' : 'image/jpeg';
+        const quality = typeof command.quality === 'number' ? command.quality : 0.92;
+        result = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          world: 'MAIN',
+          func: (idx, mime, quality) => {
+            const v = document.querySelectorAll('video')[idx];
+            if (!v) return { error: 'no video at index ' + idx };
+            if (v.readyState < 2) return { error: 'no frame decoded yet', readyState: v.readyState };
+            try {
+              const c = document.createElement('canvas');
+              c.width = v.videoWidth; c.height = v.videoHeight;
+              c.getContext('2d').drawImage(v, 0, 0);
+              return {
+                index: idx, at: Math.round(v.currentTime * 10) / 10,
+                width: c.width, height: c.height,
+                dataUrl: c.toDataURL(mime, quality)
+              };
+            } catch (e) {
+              return { error: String(e && e.message || e), hint: 'canvas tainted — video served cross-origin without CORS' };
+            }
+          },
+          args: [idx, mime, quality]
+        });
+        result = result[0]?.result ?? { error: 'no result' };
+        break;
+      }
 
       // Gemini's generated images live behind `blob:` URLs, and fetching one from
       // the page fails — measured 2026-08-01: "Failed to fetch", the URL is already
@@ -1233,7 +1449,12 @@ Use double newlines between timestamps!`;
           if (viaUS.available && viaUS.ok) {
             result = { ok: true, value: viaUS.value, via: 'userScripts' };
           } else {
-            result = { ...result, via: 'main', fallback: viaUS };
+            const viaDbg = await execViaDebugger(tab.id, command.code);
+            if (viaDbg.available && viaDbg.ok) {
+              result = { ok: true, value: viaDbg.value, via: 'debugger' };
+            } else {
+              result = { ...result, via: 'main', fallback: { userScripts: viaUS, debugger: viaDbg } };
+            }
           }
         } else if (result && result.ok) {
           result.via = 'main';
