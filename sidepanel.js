@@ -419,7 +419,9 @@ async function updateState() {
     // Send get_state command
     await chrome.runtime.sendMessage({
       action: 'command',
-      command: { action: 'get_state', id: 'state_poll_' + Date.now() }
+      // quiet: this poll goes to the state topic only, never the shared
+      // response topic that CLI callers read.
+      command: { action: 'get_state', id: 'state_poll_' + Date.now(), quiet: true }
     });
   } catch (e) {
     // Ignore errors

@@ -147,6 +147,16 @@ async function publishModeState(tabId) {
   } catch (e) { /* tab isn't Gemini or scripting unavailable — ignore */ }
 }
 
+// A quiet command is background noise (the sidepanel state poll), not a real
+// caller waiting on the shared response topic. Explicit `quiet: true` is the
+// supported flag; the `state_poll_` id prefix stays supported so an older
+// sidepanel build does not start spamming the response topic again.
+function isQuietCommand(command) {
+  if (!command) return false;
+  if (command.quiet === true) return true;
+  return typeof command.id === 'string' && command.id.startsWith('state_poll_');
+}
+
 // Update extension badge and storage
 async function updateBadge(connected) {
   chrome.storage.local.set({ mqttConnected: connected });
@@ -611,8 +621,9 @@ Use double newlines between timestamps!`;
           }
         });
         result = result[0]?.result;
-        // Auto-publish state to dedicated topic
-        publish(TOPICS.state, result, false);
+        // Auto-publish state to dedicated topic. Carry the request id and tab
+        // so a caller can tell its own state read from the sidepanel poll.
+        publish(TOPICS.state, { ...result, id: command.id, tabId: tab.id }, false);
         break;
 
       case 'get_videos':
@@ -1363,7 +1374,12 @@ Use double newlines between timestamps!`;
     tabId: tab?.id,  // Include which tab was used
     timestamp: Date.now()
   };
-  publish(TOPICS.response, response, true);
+  // The response topic is shared by every caller. Background polling must not
+  // publish there or a caller reading "one message" gets a poll frame instead
+  // of its own answer. Poll state belongs on TOPICS.state only.
+  if (!isQuietCommand(command)) {
+    publish(TOPICS.response, response, true);
+  }
   await broadcastLog('res', response);
   // After any model/mode change, push fresh retained mode state so consoles update
   // even if the response itself is missed (worker was mid-reconnect).
