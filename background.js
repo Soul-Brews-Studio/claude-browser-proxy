@@ -184,6 +184,7 @@ async function handleCommand(topic, command) {
   await broadcastLog('cmd', command);
 
   let result;
+  let tab;
 
   try {
     // === TAB MANAGEMENT ACTIONS (don't require existing Gemini tab) ===
@@ -494,7 +495,6 @@ Use double newlines between timestamps!`;
     }
 
     // === RESOLVE TARGET TAB ===
-    let tab;
     if (command.tabId) {
       // Use specific tab if provided - simple and direct
       tab = await chrome.tabs.get(command.tabId);
@@ -1695,3 +1695,30 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 
 // Publish initial page after connection
 setTimeout(publishCurrentPage, 2000);
+
+// === MV3 KEEPALIVE (added 2026-08-05) ===
+// Problem: the MV3 service worker sleeps after ~30s idle. When it sleeps the MQTT
+// WebSocket dies with it, so commands published to claude/browser/command are simply
+// dropped and the caller sees a silent timeout. chrome.alarms fires even when the
+// worker is asleep and wakes it back up; reconnecting MQTT on wake keeps the circuit
+// usable without the caller having to send warm-up pings first.
+const KEEPALIVE_ALARM = 'claude-browser-keepalive';
+
+chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.4 }); // ~24s
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name !== KEEPALIVE_ALARM) return;
+  if (client && isConnected) {
+    // Touch the connection so both the worker and the socket stay warm.
+    publish(TOPICS.status, {
+      status: 'online',
+      keepalive: true,
+      timestamp: Date.now(),
+      version: VERSION
+    }, true);
+  } else {
+    // Socket died while the worker was asleep - rebuild it.
+    console.log('[Keepalive] MQTT not connected, reconnecting');
+    try { connect(); } catch (e) { console.error('[Keepalive] reconnect failed', e); }
+  }
+});
