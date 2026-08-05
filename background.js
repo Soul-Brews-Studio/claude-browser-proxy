@@ -320,6 +320,16 @@ Use double newlines between timestamps!`;
         publish(TOPICS.response, { ...result, id: command.id, action: command.action });
         return;
 
+      case 'close_tab': {
+        // Close a specific tab (or the caller's pinned tab if omitted)
+        const tabIdToClose = command.tabId;
+        if (!tabIdToClose) throw new Error('tabId required for close_tab');
+        await chrome.tabs.remove(tabIdToClose);
+        result = { success: true, tabId: tabIdToClose, message: 'Tab closed' };
+        publish(TOPICS.response, { ...result, id: command.id, action: command.action });
+        return;
+      }
+
       case 'inject_badge':
         // DEBUG: Inject badge into specific tab
         if (!command.tabId) throw new Error('tabId required');

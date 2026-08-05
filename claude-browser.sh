@@ -130,6 +130,7 @@ case "$1" in
   state)       read_state ;;
   tabs)        run_command '"action":"list_tabs"' ;;
   new-tab)     run_command '"action":"create_tab"' ;;
+  close-tab)   run_command '"action":"close_tab"' ;;
   click)       run_command "\"action\":\"click\",\"selector\":\"$2\"" ;;
   type)        run_command "\"action\":\"type\",\"selector\":\"$2\",\"text\":\"$3\"" ;;
   scroll)      run_command "\"action\":\"scroll\",\"direction\":\"${2:-down}\"" ;;
@@ -159,6 +160,7 @@ case "$1" in
     echo "  state       - Get Gemini state (loading/responseCount)"
     echo "  tabs        - List Gemini tabs"
     echo "  new-tab     - Create a new Gemini tab (reserve it with --tab)"
+  echo "  close-tab   - Close a tab (target it with --tab <tabId>)"
     echo "  chat <text> - Send a message to Gemini"
     echo "  response    - Get the latest Gemini answer"
     echo "  click <sel> - Click element"
