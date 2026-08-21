@@ -147,6 +147,16 @@ async function publishModeState(tabId) {
   } catch (e) { /* tab isn't Gemini or scripting unavailable — ignore */ }
 }
 
+// A quiet command is background noise (the sidepanel state poll), not a real
+// caller waiting on the shared response topic. Explicit `quiet: true` is the
+// supported flag; the `state_poll_` id prefix stays supported so an older
+// sidepanel build does not start spamming the response topic again.
+function isQuietCommand(command) {
+  if (!command) return false;
+  if (command.quiet === true) return true;
+  return typeof command.id === 'string' && command.id.startsWith('state_poll_');
+}
+
 // Update extension badge and storage
 async function updateBadge(connected) {
   chrome.storage.local.set({ mqttConnected: connected });
@@ -184,6 +194,7 @@ async function handleCommand(topic, command) {
   await broadcastLog('cmd', command);
 
   let result;
+  let tab;
 
   try {
     // === TAB MANAGEMENT ACTIONS (don't require existing Gemini tab) ===
@@ -308,6 +319,16 @@ Use double newlines between timestamps!`;
         result = { success: true, tabId: command.tabId };
         publish(TOPICS.response, { ...result, id: command.id, action: command.action });
         return;
+
+      case 'close_tab': {
+        // Close a specific tab (or the caller's pinned tab if omitted)
+        const tabIdToClose = command.tabId;
+        if (!tabIdToClose) throw new Error('tabId required for close_tab');
+        await chrome.tabs.remove(tabIdToClose);
+        result = { success: true, tabId: tabIdToClose, message: 'Tab closed' };
+        publish(TOPICS.response, { ...result, id: command.id, action: command.action });
+        return;
+      }
 
       case 'inject_badge':
         // DEBUG: Inject badge into specific tab
@@ -494,7 +515,6 @@ Use double newlines between timestamps!`;
     }
 
     // === RESOLVE TARGET TAB ===
-    let tab;
     if (command.tabId) {
       // Use specific tab if provided - simple and direct
       tab = await chrome.tabs.get(command.tabId);
@@ -611,8 +631,9 @@ Use double newlines between timestamps!`;
           }
         });
         result = result[0]?.result;
-        // Auto-publish state to dedicated topic
-        publish(TOPICS.state, result, false);
+        // Auto-publish state to dedicated topic. Carry the request id and tab
+        // so a caller can tell its own state read from the sidepanel poll.
+        publish(TOPICS.state, { ...result, id: command.id, tabId: tab.id }, false);
         break;
 
       case 'get_videos':
@@ -1363,7 +1384,12 @@ Use double newlines between timestamps!`;
     tabId: tab?.id,  // Include which tab was used
     timestamp: Date.now()
   };
-  publish(TOPICS.response, response, true);
+  // The response topic is shared by every caller. Background polling must not
+  // publish there or a caller reading "one message" gets a poll frame instead
+  // of its own answer. Poll state belongs on TOPICS.state only.
+  if (!isQuietCommand(command)) {
+    publish(TOPICS.response, response, true);
+  }
   await broadcastLog('res', response);
   // After any model/mode change, push fresh retained mode state so consoles update
   // even if the response itself is missed (worker was mid-reconnect).
@@ -1695,3 +1721,30 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 
 // Publish initial page after connection
 setTimeout(publishCurrentPage, 2000);
+
+// === MV3 KEEPALIVE (added 2026-08-05) ===
+// Problem: the MV3 service worker sleeps after ~30s idle. When it sleeps the MQTT
+// WebSocket dies with it, so commands published to claude/browser/command are simply
+// dropped and the caller sees a silent timeout. chrome.alarms fires even when the
+// worker is asleep and wakes it back up; reconnecting MQTT on wake keeps the circuit
+// usable without the caller having to send warm-up pings first.
+const KEEPALIVE_ALARM = 'claude-browser-keepalive';
+
+chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.4 }); // ~24s
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name !== KEEPALIVE_ALARM) return;
+  if (client && isConnected) {
+    // Touch the connection so both the worker and the socket stay warm.
+    publish(TOPICS.status, {
+      status: 'online',
+      keepalive: true,
+      timestamp: Date.now(),
+      version: VERSION
+    }, true);
+  } else {
+    // Socket died while the worker was asleep - rebuild it.
+    console.log('[Keepalive] MQTT not connected, reconnecting');
+    try { connect(); } catch (e) { console.error('[Keepalive] reconnect failed', e); }
+  }
+});

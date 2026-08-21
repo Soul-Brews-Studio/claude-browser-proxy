@@ -4,6 +4,7 @@
   "version": "26.8.1.2015",
   "description": "Control Gemini and Messenger from Claude Code via MQTT",
   "permissions": [
+    "alarms",
     "activeTab",
     "scripting",
     "downloads",
